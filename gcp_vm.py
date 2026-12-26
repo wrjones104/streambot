@@ -1,4 +1,5 @@
 import asyncio
+from typing import Optional
 import aiohttp
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import service_account
@@ -8,7 +9,7 @@ COMPUTE_BASE_URL = "https://compute.googleapis.com"
 
 
 class GCPVMError(Exception):
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)
         self.status_code = status_code
 
@@ -43,7 +44,7 @@ class GCPVMClient:
         self._base_url = base_url.rstrip("/")
         self._timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         self._credentials = None
-        self._session: aiohttp.ClientSession | None = None
+        self._session: Optional[aiohttp.ClientSession] = None
         self._token_lock = asyncio.Lock()
 
     def _get_access_token(self) -> str:
