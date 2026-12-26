@@ -1,0 +1,10 @@
+bot_config.db
+*.db
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+gcp-*.json
+*-sa-key.json
+*service-account*.json

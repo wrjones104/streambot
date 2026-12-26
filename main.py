@@ -2,17 +2,21 @@ import asyncio
 import datetime
 import calendar
 import json
+import math
 import os
 import sys
 import logging
+import time
 from sqlite3 import connect
 
+import aiohttp
 import discord
 from discord.ext import tasks, commands
 from discord.utils import get
 from discord import app_commands
 
 import db_manager
+from gcp_vm import GCPVMClient, GCPVMError
 from twitch_api import TwitchAPI
 from views import streamButton
 
@@ -25,11 +29,23 @@ def get_sync_db_connection():
     conn.row_factory = lambda cursor, row: row[0]
     return conn
 
+RESTREAM_START_COOLDOWN_SECONDS = 60.0
+GCP_REQUIRED_KEYS = ('project', 'zone', 'instance', 'sa_key_path', 'restream_role_id')
+
 def check_admin(interaction: discord.Interaction):
     """Checks if the user has one of the admin roles."""
     # This could be improved by storing role IDs in the database instead of hardcoding names
     admin_roles = {"Racebot Admin", "Moderation team", "Admins"}
     return any(role.name in admin_roles for role in interaction.user.roles)
+
+def check_restream_role(interaction: discord.Interaction) -> bool:
+    allowed_role_id = interaction.client.restream_role_id
+    if allowed_role_id is None:
+        logging.warning("start-restream invoked, but gcp.restream_role_id is not configured.")
+        return False
+    if not isinstance(interaction.user, discord.Member):
+        return False
+    return any(role.id == allowed_role_id for role in interaction.user.roles)
 
 def restart_bot():
     """Restarts the bot.
@@ -54,6 +70,10 @@ class StreamBot(commands.Bot):
         super().__init__(command_prefix='%^!', intents=intents, **options)
         self.db_conn = None
         self.twitch_api = None
+        self.gcp_vm = None
+        self.restream_role_id = None
+        self._restream_start_lock = asyncio.Lock()
+        self._restream_last_started = None
         self.current_stream_msgs = {}  # In-memory cache of posted stream messages
 
     async def setup_hook(self) -> None:
@@ -75,6 +95,8 @@ class StreamBot(commands.Bot):
         self.twitch_api = TwitchAPI(client_id, client_secret, self.db_conn)
         logging.info("Twitch API client initialized.")
 
+        await self._load_gcp_config()
+
         # --- Sync slash commands ---
         synclist = await self.tree.sync()
         logging.info(f"Slash Commands Synced: {len(synclist)}")
@@ -82,12 +104,43 @@ class StreamBot(commands.Bot):
         # --- Start background task ---
         self.get_streams_task.start()
 
+    async def _load_gcp_config(self) -> None:
+        gcp_config = await db_manager.get_all_config(self.db_conn, 'gcp')
+        if not gcp_config:
+            logging.info("GCP VM starter is not configured; /start-restream will remain disabled.")
+            return
+
+        missing = [key for key in GCP_REQUIRED_KEYS if not gcp_config.get(key)]
+        if missing:
+            logging.warning(f"GCP VM starter missing config keys: {', '.join(missing)}")
+            return
+
+        try:
+            role_id = int(gcp_config['restream_role_id'])
+        except ValueError:
+            logging.error("Invalid gcp.restream_role_id in database; expected a numeric Discord role ID.")
+            return
+
+        if not os.path.isfile(gcp_config['sa_key_path']):
+            logging.warning(f"GCP service account key file not found at configured path: {gcp_config['sa_key_path']}")
+
+        self.restream_role_id = role_id
+        self.gcp_vm = GCPVMClient(
+            gcp_config['project'],
+            gcp_config['zone'],
+            gcp_config['instance'],
+            gcp_config['sa_key_path'],
+        )
+        logging.info("GCP VM starter configured.")
+
     async def on_ready(self):
         logging.info(f"Logged in as {self.user.name} (ID: {self.user.id})")
         logging.info(f"discord.py version: {discord.__version__}")
 
     async def close(self):
         logging.info("Closing connections...")
+        if self.gcp_vm:
+            await self.gcp_vm.close()
         if self.twitch_api:
             await self.twitch_api.close()
         if self.db_conn:
@@ -280,6 +333,83 @@ client = StreamBot(intents=intents)
 async def restart(interaction: discord.Interaction):
     await interaction.response.send_message('Restarting bot...')
     restart_bot()
+
+@client.tree.command(name="start-restream", description="Start the restreamer VM")
+@app_commands.guild_only()
+@app_commands.check(check_restream_role)
+async def start_restream(interaction: discord.Interaction):
+    if client.gcp_vm is None:
+        await interaction.response.send_message(
+            "The restreamer VM is not configured yet. Please contact a bot admin.",
+            ephemeral=True,
+        )
+        return
+
+    if client._restream_start_lock.locked():
+        await interaction.response.send_message(
+            "A restreamer VM start request is already in progress.",
+            ephemeral=True,
+        )
+        return
+
+    if client._restream_last_started is not None:
+        remaining = RESTREAM_START_COOLDOWN_SECONDS - (time.monotonic() - client._restream_last_started)
+        if remaining > 0:
+            await interaction.response.send_message(
+                f"The restreamer VM was just started. Try again in {math.ceil(remaining)}s.",
+                ephemeral=True,
+            )
+            return
+
+    async with client._restream_start_lock:
+        if client._restream_last_started is not None:
+            remaining = RESTREAM_START_COOLDOWN_SECONDS - (time.monotonic() - client._restream_last_started)
+            if remaining > 0:
+                await interaction.response.send_message(
+                    f"The restreamer VM was just started. Try again in {math.ceil(remaining)}s.",
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.defer()
+        try:
+            operation = await client.gcp_vm.start_instance()
+        except FileNotFoundError:
+            logging.error("GCP service account key file not found.")
+            await interaction.followup.send(
+                "Failed to start the restreamer VM: service account key file was not found on the host."
+            )
+            return
+        except GCPVMError as exc:
+            logging.error(f"GCP VM start failed (status={exc.status_code}): {exc}")
+            await interaction.followup.send(f"Failed to start the restreamer VM: {exc}")
+            return
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logging.error(f"Network error while starting GCP VM: {exc}")
+            await interaction.followup.send(
+                "Failed to reach Google Cloud to start the restreamer VM. Please try again."
+            )
+            return
+
+        client._restream_last_started = time.monotonic()
+        status = operation.get("status", "PENDING")
+        if status == "DONE":
+            await interaction.followup.send(
+                "Restreamer VM start completed (status: DONE). If it wasn't already running, Mobliz Chronicle should join VC shortly."
+            )
+        else:
+            await interaction.followup.send(
+                f"Restreamer VM start requested (status: {status}). Mobliz Chronicle should join VC in about 30 seconds."
+            )
+
+@start_restream.error
+async def on_start_restream_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+    if isinstance(error, app_commands.CheckFailure):
+        await send("You do not have permission to start the restreamer VM.", ephemeral=True)
+    else:
+        logging.error(f"Error in /start-restream: {error}", exc_info=True)
+        await send("An unexpected error occurred while starting the restreamer VM.", ephemeral=True)
 
 # --- Admin Command Group ---
 admin_group = app_commands.Group(name="admin", description="Admin commands for bot configuration")

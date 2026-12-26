@@ -2,3 +2,5 @@ discord.py
 aiohttp
 aiosqlite
 aiodns
+google-auth
+requests

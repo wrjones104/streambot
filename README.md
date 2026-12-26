@@ -58,4 +58,26 @@ This Python-based Discord bot monitors Twitch streams and sends notifications to
 
 ### User Commands
 
+* `/start-restream`: Starts the configured restreamer GCP VM. Restricted to the configured Discord role ID with a 60-second cooldown.
 * The bot also has a "See Keywords" button in its messages.
+
+### Restreamer VM Starter (Optional)
+
+`/start-restream` stays disabled until all five keys exist under the `gcp` category in `bot_config.db`:
+
+* `project`: GCP project ID
+* `zone`: Compute Engine zone (for example, `us-east1-b`)
+* `instance`: Compute Engine VM instance name
+* `sa_key_path`: Path to the service account JSON key outside this repository
+* `restream_role_id`: Numeric Discord role ID allowed to run the command
+
+Store the service account key file outside the repo and restrict its permissions (for example, `chmod 600 /etc/streambot/gcp-vm-starter.json`). Restart the bot after inserting the rows:
+
+```sql
+INSERT OR REPLACE INTO config (category, key, value) VALUES
+  ('gcp', 'project', '<gcp-project-id>'),
+  ('gcp', 'zone', '<gcp-zone>'),
+  ('gcp', 'instance', '<vm-instance-name>'),
+  ('gcp', 'sa_key_path', '/etc/streambot/gcp-vm-starter.json'),
+  ('gcp', 'restream_role_id', '<discord-role-id>');
+```
